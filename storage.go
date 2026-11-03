@@ -81,7 +81,7 @@ func ReplayWAL(path string) (map[string]string, map[string]uint64, error) {
 			versions[e.Key] = e.Version
 		case "delete":
 			delete(data, e.Key)
-			delete(versions, e.Key)
+			versions[e.Key] = e.Version
 		}
 		goodBytes += int64(len(line))
 	}

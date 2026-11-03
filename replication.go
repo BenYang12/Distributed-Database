@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 )
 
@@ -24,7 +25,7 @@ func (n *Node) replicateToChildren(key, value string, version uint64) (chan bool
 		go func(addr string) {
 			// build JSON body
 			replicationData := map[string]string{"key": key, "value": value, "version": strconv.FormatUint(version, 10)}
-			// json.Marhsal returns (bytes, error), turns Go -> JSON
+			// json.Marshal returns (bytes, error), turns Go -> JSON
 			jsonData, _ := json.Marshal(replicationData)
 
 			// http.Post(url, contentType, body) sends a POST
@@ -46,12 +47,16 @@ func (n *Node) replicateToChildren(key, value string, version uint64) (chan bool
 // replicateDeletionToChildren: fans deletion to every child, concurrently
 // like replicateToChildren, but sends a DELETE (no body)
 // marks it as replication so children apply-and-stop instead of redirecting
-func (n *Node) replicateDeletionToChildren(key string) {
-	for _, childAddr := range n.childNodes {
+func (n *Node) replicateDeletionToChildren(key string, version uint64) {
+	n.mu.RLock()
+	children := append([]string(nil), n.childNodes...)
+	n.mu.RUnlock()
+
+	for _, childAddr := range children {
 		go func(addr string) {
 			// Build a DELETE request
 			// deletes carry key in URL, not a body, so body arg is nil
-			req, err := http.NewRequest(http.MethodDelete, "http://"+addr+"/delete?key="+key, nil)
+			req, err := http.NewRequest(http.MethodDelete, "http://"+addr+"/delete?key="+url.QueryEscape(key)+"&version="+strconv.FormatUint(version, 10), nil)
 			if err != nil {
 				log.Printf("Failed to create DELETE request for %s: %v", addr, err)
 				return
@@ -61,7 +66,7 @@ func (n *Node) replicateDeletionToChildren(key string) {
 			req.Header.Set("X-Replication", "true")
 
 			// Do(req) sends our custom request
-			resp, err := http.DefaultClient.Do(req)
+			resp, err := peerClient.Do(req)
 			if err != nil {
 				log.Printf("Failed to replicate deletion to %s: %v", addr, err)
 				return // resp is nil on error — correctly, we don't touch it

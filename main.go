@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -74,7 +75,38 @@ func main() {
 		fmt.Printf("Recovered %d keys from %s\n", len(data), *walPath)
 	}
 
-	// A child must join the cluster before serving: register, then catch up
+	// Get
+	http.HandleFunc("/get", node.Get)
+	// Put
+	http.HandleFunc("/put", node.Put)
+	// Delete
+	http.HandleFunc("/delete", node.Delete)
+	// Display
+	http.HandleFunc("/display", node.DisplayData)
+	// Health Check
+	// Fprintln writes text to first arg -> w is response so text goes back to caller
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "Distributed-Database node is alive!")
+	})
+	// Replicate
+	http.HandleFunc("/replicate", node.Replicate)
+	http.HandleFunc("/setParent", node.SetParentNode)
+	http.HandleFunc("/addChild", node.AddChildNode)
+	http.HandleFunc("/children", node.Children)
+	http.HandleFunc("/snapshot", node.Snapshot)
+
+	listener, err := net.Listen("tcp", ":"+*port)
+	if err != nil {
+		log.Fatalf("Failed to listen on port %s: %v", *port, err)
+	}
+	go func() {
+		log.Fatal(http.Serve(listener, nil))
+	}()
+
+	fmt.Printf("Node running on port %s (Parent: %v, Parent Node: %s, Child Nodes: %v)\n", *port, *isParent, node.parentNode, childNodeList)
+	fmt.Println("Self address detected as:", selfAddress)
+
+	// A child joins the cluster once it is already serving: register, then catch up
 	if !node.isParent {
 		if node.parentNode == "" {
 			log.Fatal("Parent node address is not set")
@@ -95,29 +127,5 @@ func main() {
 		go node.monitorParent(2*time.Second, 3)
 	}
 
-	// Get
-	http.HandleFunc("/get", node.Get)
-	// Put
-	http.HandleFunc("/put", node.Put)
-	// Delete
-	http.HandleFunc("/delete", node.Delete)
-	// Display
-	http.HandleFunc("/display", node.DisplayData)
-	// Health Check
-	// Fprintln writes text to first arg -> w is response so text goes back to caller
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintln(w, "Distributed-Database node is alive!")
-	})
-	// Replicate
-	http.HandleFunc("/replicate", node.Replicate)
-	http.HandleFunc("/setParent", node.SetParentNode)
-	http.HandleFunc("/addChild", node.AddChildNode)
-	http.HandleFunc("/children", node.Children)
-
-	fmt.Printf("Node running on port %s (Parent: %v, Parent Node: %s, Child Nodes: %v)\n", *port, *isParent, node.parentNode, childNodeList)
-	fmt.Println("Self address detected as:", selfAddress)
-
-	// Serve on the CONFIGURED port. log.Fatal prints the error and exits(1)
-	// if ListenAndServe ever returns (it only returns on failure).
-	log.Fatal(http.ListenAndServe(":"+*port, nil))
+	select {}
 }

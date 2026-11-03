@@ -77,7 +77,7 @@ func (n *Node) quorumGet(w http.ResponseWriter, key string, readQuorum int) {
 			continue
 		}
 		answered++
-		if reply.found && (!best.found || reply.version > best.version) {
+		if answered == 1 || reply.version > best.version {
 			best = reply
 		}
 	}

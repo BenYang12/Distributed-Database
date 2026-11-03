@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 )
 
@@ -43,12 +44,12 @@ func (n *Node) Get(w http.ResponseWriter, r *http.Request) {
 
 	n.mu.RUnlock()
 
+	w.Header().Set("X-Version", strconv.FormatUint(version, 10))
 	if !exists {
 		http.Error(w, "Key not found", http.StatusNotFound)
 		return
 	}
 
-	w.Header().Set("X-Version", strconv.FormatUint(version, 10))
 	w.WriteHeader(http.StatusOK)
 	// Fprintf is like printf, but writes to w
 	fmt.Fprintf(w, "Value: %s\n", value)
@@ -71,10 +72,14 @@ func (n *Node) Put(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	n.mu.RLock()
+	isParent, parent := n.isParent, n.parentNode
+	n.mu.RUnlock()
+
 	// CHILD BRANCH: child must not store writes -> forwards to the parent
-	if !n.isParent {
+	if !isParent {
 		// a child with no known parent can't forward. 500 = our side can't proceed
-		if n.parentNode == "" {
+		if parent == "" {
 			http.Error(w, "Parent node not available", http.StatusInternalServerError)
 			return
 		}
@@ -93,7 +98,7 @@ func (n *Node) Put(w http.ResponseWriter, r *http.Request) {
 
 		// Build a NEW POST request to the parent's /put
 		// use http.NewRequest (not http.Post) b/c I need to set headers.
-		url := "http://" + n.parentNode + r.URL.RequestURI()
+		url := "http://" + parent + r.URL.RequestURI()
 		req, err := http.NewRequest("POST", url, bytes.NewBuffer(bodyBytes))
 		if err != nil {
 			http.Error(w, "Failed to create request to parent node", http.StatusInternalServerError)
@@ -107,8 +112,7 @@ func (n *Node) Put(w http.ResponseWriter, r *http.Request) {
 
 		// http.Client is the thing that actually SENDS a custom request.
 		// client.Do(req) performs it and returns the parent's response
-		client := &http.Client{}
-		resp, err := client.Do(req)
+		resp, err := peerClient.Do(req)
 		if err != nil {
 			http.Error(w, "Failed to forward request to parent node", http.StatusInternalServerError)
 			return
@@ -219,30 +223,40 @@ func (n *Node) Delete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Replication push from parent? header tells us.
-	// r.Header.Get returns "" if header is absent, so this is false for ordinary client requests and true only for parent-steamped ones.
+	// r.Header.Get returns "" if header is absent, so this is false for ordinary client requests and true only for parent-stamped ones.
 	isReplication := r.Header.Get("X-Replication") == "true"
 
 	if !isReplication && n.redirectToOwner(w, r, key) {
 		return
 	}
 
+	n.mu.RLock()
+	isParent, parent := n.isParent, n.parentNode
+	n.mu.RUnlock()
+
 	// CHILD BRANCH
-	if !n.isParent {
+	if !isParent {
 		if !isReplication {
 			// real client is deleting on child -> bounce the client to the parent with 307 temporary redirect
-			if n.parentNode == "" {
+			if parent == "" {
 				http.Error(w, "Parent node not available", http.StatusInternalServerError)
 				return
 			}
-			http.Redirect(w, r, "http://"+n.parentNode+"/delete?key="+key, http.StatusTemporaryRedirect)
+			http.Redirect(w, r, "http://"+parent+"/delete?key="+url.QueryEscape(key), http.StatusTemporaryRedirect)
 			return
 		}
-		// if its not a replication, this delete came FROM the parent (X-Replication: true)
+		// it is a replication: this delete came FROM the parent (X-Replication: true)
 
-		// in this case, it is a replication, so  just apply locally and don't forward
+		// so just apply locally and don't forward
+		version, _ := strconv.ParseUint(r.URL.Query().Get("version"), 10, 64)
 		n.mu.Lock()
+		if version <= n.versions[key] {
+			n.mu.Unlock()
+			fmt.Fprintf(w, "Ignored stale deletion of key: %s\n", key)
+			return
+		}
 		delete(n.data, key)
-		delete(n.versions, key)
+		n.versions[key] = version
 		n.mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprintf(w, "Replicated deletion of key: %s\n", key)
@@ -251,19 +265,21 @@ func (n *Node) Delete(w http.ResponseWriter, r *http.Request) {
 
 	// PARENT branch: client initiated delete at source of truth
 	n.mu.Lock()
+	n.version++
+	version := n.version
 	if n.wal != nil {
-		if err := n.wal.Append(logEntry{Op: "delete", Key: key}); err != nil {
+		if err := n.wal.Append(logEntry{Op: "delete", Key: key, Version: version}); err != nil {
 			n.mu.Unlock()
 			http.Error(w, "Failed to persist delete", http.StatusInternalServerError)
 			return
 		}
 	}
 	delete(n.data, key)
-	delete(n.versions, key)
+	n.versions[key] = version
 	n.mu.Unlock()
 
 	// Fan out deletion to every child (stamped as replication)
-	n.replicateDeletionToChildren(key)
+	n.replicateDeletionToChildren(key, version)
 	w.WriteHeader(http.StatusOK)
 	fmt.Fprintf(w, "Deleted key: %s\n", key)
 }
@@ -296,8 +312,12 @@ func (n *Node) DisplayData(w http.ResponseWriter, r *http.Request) {
 // Replicate is Child node's inbox: POST /replicate with {"key":"...","value":"..."}
 // The parent calls this on each child to "push out" a write
 func (n *Node) Replicate(w http.ResponseWriter, r *http.Request) {
+	n.mu.RLock()
+	isParent := n.isParent
+	n.mu.RUnlock()
+
 	// Only children accept replicated data
-	if n.isParent {
+	if isParent {
 		http.Error(w, "Parent node cannot receive replication data!", http.StatusBadRequest)
 		return
 	}
@@ -321,6 +341,11 @@ func (n *Node) Replicate(w http.ResponseWriter, r *http.Request) {
 	version, _ := strconv.ParseUint(body["version"], 10, 64)
 
 	n.mu.Lock()
+	if version <= n.versions[key] {
+		n.mu.Unlock()
+		fmt.Fprintf(w, "Ignored stale write: %s\n", key)
+		return
+	}
 	n.data[key] = value
 	n.versions[key] = version
 	n.mu.Unlock()

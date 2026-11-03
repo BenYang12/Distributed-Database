@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 )
 
 // GetSelfAddress() finds an address other nodes can actually reach this one at, and appends the given port.
@@ -56,8 +57,12 @@ func (n *Node) registerWithParent() error {
 	registrationData := map[string]string{"childNode": n.selfAddress}
 	jsonData, _ := json.Marshal(registrationData) // json.Marshal: Go -> JSON
 
+	n.mu.RLock()
+	parent := n.parentNode
+	n.mu.RUnlock()
+
 	// POST to parent's /addChild endpoint
-	resp, err := http.Post("http://"+n.parentNode+"/addChild", "application/json", bytes.NewBuffer(jsonData))
+	resp, err := peerClient.Post("http://"+parent+"/addChild", "application/json", bytes.NewBuffer(jsonData))
 	if err != nil {
 		return err
 	}
@@ -70,10 +75,19 @@ func (n *Node) registerWithParent() error {
 	return nil // success
 }
 
+type snapshot struct {
+	Data     map[string]string `json:"data"`
+	Versions map[string]uint64 `json:"versions"`
+}
+
 // synchronizeData pulls parent's ENTIRE dataset and adopts it
 // for freshly joined/lagging children
 func (n *Node) synchronizeData() error {
-	resp, err := http.Get("http://" + n.parentNode + "/display")
+	n.mu.RLock()
+	parent := n.parentNode
+	n.mu.RUnlock()
+
+	resp, err := peerClient.Get("http://" + parent + "/snapshot")
 	if err != nil {
 		return err
 	}
@@ -85,23 +99,43 @@ func (n *Node) synchronizeData() error {
 	}
 
 	// Decode parent's whole map
-	var data map[string]string
-	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+	var snap snapshot
+	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
 		return err
 	}
 
-	// REPLACE local map under write lock
 	n.mu.Lock()
-	n.data = data
-	n.versions = make(map[string]uint64)
+	for key, version := range snap.Versions {
+		if version < n.versions[key] {
+			continue
+		}
+		if value, ok := snap.Data[key]; ok {
+			n.data[key] = value
+		} else {
+			delete(n.data, key)
+		}
+		n.versions[key] = version
+	}
 	n.mu.Unlock()
 	return nil
+}
+
+func (n *Node) Snapshot(w http.ResponseWriter, r *http.Request) {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(snapshot{Data: n.data, Versions: n.versions})
 }
 
 // AddChildNode is Parent's endpoint: POST /addChild {"childNode": "<addr>"}
 // A child calls this (via registerWithParent) to join the replication set
 func (n *Node) AddChildNode(w http.ResponseWriter, r *http.Request) {
-	if !n.isParent {
+	n.mu.RLock()
+	isParent := n.isParent
+	n.mu.RUnlock()
+
+	if !isParent {
 		http.Error(w, "Only parent nodes can add child nodes!", http.StatusBadRequest)
 		return
 	}
@@ -122,7 +156,9 @@ func (n *Node) AddChildNode(w http.ResponseWriter, r *http.Request) {
 	// append grows slice by one, returning new slice
 	// do this under write lock
 	n.mu.Lock()
-	n.childNodes = append(n.childNodes, newChild)
+	if !slices.Contains(n.childNodes, newChild) {
+		n.childNodes = append(n.childNodes, newChild)
+	}
 	n.mu.Unlock()
 
 	w.WriteHeader(http.StatusOK)
@@ -134,8 +170,11 @@ func (n *Node) AddChildNode(w http.ResponseWriter, r *http.Request) {
 // Lets running child switch to a new parent at runtime
 // building block for failover
 func (n *Node) SetParentNode(w http.ResponseWriter, r *http.Request) {
+	n.mu.RLock()
+	isParent := n.isParent
+	n.mu.RUnlock()
 
-	if n.isParent {
+	if isParent {
 		http.Error(w, "Parent nodes cannot have a parent", http.StatusBadRequest)
 		return
 	}

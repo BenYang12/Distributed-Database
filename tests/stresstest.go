@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"math/rand"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -15,25 +14,20 @@ func benchmarkRequests(numRequests int, numPorts int) {
 	// WaitGroup: lets main() wait until every request goroutine has finished.
 	var wg sync.WaitGroup
 
-
-	concurrency := 5     // max requests in flight at once (semaphore size)
-	ports := []int{8080, 8081, 8082} // the node ports to hit 
+	concurrency := 5                 // max requests in flight at once (semaphore size)
+	ports := []int{8080, 8081, 8082} // the node ports to hit
 	key := "name"
-
-	// Seed the RNG
-	rand.Seed(time.Now().UnixNano())
 
 	// Buffered channel used as a SEMAPHORE: it holds up to concurrency tokens.
 	// sending blocks when full, so no more than concurrency requests run at once
 	// if concurency was 0, then it would be a unbufferred channel
 	requestCh := make(chan struct{}, concurrency)
 
-
 	// A shared counter, incremented atomically, to round-robin across ports.
 	var portIndex uint64 = 0
 	portsLen := uint64(numPorts)
 
-	// A custom Transport that pools/reuses connections instead of a new TCP handshake per request. 
+	// A custom Transport that pools/reuses connections instead of a new TCP handshake per request.
 	transport := &http.Transport{
 		MaxIdleConnsPerHost: 100,
 	}
@@ -45,8 +39,8 @@ func benchmarkRequests(numRequests int, numPorts int) {
 	start := time.Now()
 
 	for i := 0; i < numRequests; i++ {
-		wg.Add(1)                // register one more goroutine with the WaitGroup
-		requestCh <- struct{}{}  // acquire a semaphore slot (blocks if 5 are busy)
+		wg.Add(1)               // register one more goroutine with the WaitGroup
+		requestCh <- struct{}{} // acquire a semaphore slot (blocks if 5 are busy)
 		go func() {
 			defer wg.Done() // mark this goroutine done when it returns
 
@@ -75,10 +69,8 @@ func benchmarkRequests(numRequests int, numPorts int) {
 	fmt.Printf("Average time per request: %s\n\n", elapsed/time.Duration(numRequests))
 }
 
-
 func main() {
 	numRequests := 10000
-	numPorts := 3 
+	numPorts := 3
 	benchmarkRequests(numRequests, numPorts)
 }
-
