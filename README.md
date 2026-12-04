@@ -50,6 +50,58 @@ Children don't have to be listed ahead of time. When a new child starts, it:
 
 It registers before syncing. If it synced first, any write that arrived between the sync and the registration would be missed. This is the same idea as auto-scaling in the cloud: start another container, and it joins the cluster and fills itself in.
 
+## Going further
+
+Once the basic cluster worked, I went back and fixed its biggest weaknesses one at a time.
+
+### Persistence: a write-ahead log
+
+Everything used to live only in memory, so restarting the parent wiped the database. Now, if you start the parent with `-wal <file>`, every write is appended to that file as one JSON line and flushed to disk with `fsync` **before** the map changes and before the client gets an OK. This is a write-ahead log: log first, then apply, then acknowledge.
+
+On boot, the parent replays the log to rebuild its map. If the last line is half-written (the process crashed mid-write), it gets trimmed off, because that write was never acknowledged. A broken line in the _middle_ of the log stops startup with an error instead, since silently skipping it would drop every write after it. Only the parent keeps a log, because children can always rebuild from the parent.
+
+### Health checks: noticing dead children
+
+Before, a dead child stayed in the replica set forever, and every write logged another `Failed to replicate` error. Now the parent checks each child (`GET /`) every 2 seconds with a 1-second timeout. After 3 missed checks in a row, that child is removed. If it comes back, it just registers again.
+
+The tricky part is that a node can't tell "dead" from "slow". All it can know is "didn't answer in time." A short timeout and a low miss count find failures fast but sometimes remove healthy nodes. A long timeout is safer but slower. 1 second and 3 misses is my middle ground.
+
+### Parent failover
+
+The parent was a single point of failure. Now each child checks on the parent every 2 seconds, and each check also downloads the current list of children (`GET /children`). If the parent misses 3 checks in a row, every child independently sorts the list of surviving children and picks the lowest address. Since they all have the same list, they all pick the same node without talking to each other. That node promotes itself to parent and takes the others as its children, and the rest switch over and sync from it.
+
+In my tests, a new parent took over about 6 seconds after I killed the old one, and writes sent to any child kept working. This is **not** Raft: there's no voting and no terms, so it can end up with two parents (see the limitations below). Building it showed me exactly which problems consensus is designed to solve.
+
+### Sharding: consistent hashing
+
+A single parent means all writes go through one machine. With `-shards`, the cluster can run several independent shards (each one a parent plus its children). Every node gets the same list of shard parents and places them on a hash ring (CRC32, with 100 virtual nodes per shard so keys spread evenly). A key belongs to the first shard point on the ring after the key's hash. If a request reaches the wrong shard, it gets a 307 redirect to the right one.
+
+The point of consistent hashing is what happens when you add a shard. With plain `hash(key) % N`, going from 2 to 3 shards moves about two-thirds of all keys. With the ring, it moved **34.5% of 10,000 keys**, and every moved key went to the new shard.
+
+### Tunable consistency: quorums
+
+Every write now gets a version number from a counter on the parent, and clients can choose how safe each request should be:
+
+- `PUT /put?w=2` doesn't reply until 2 nodes have the write (otherwise it returns 503).
+- `GET /get?key=k&r=2` asks the replicas, waits for 2 answers, and returns the one with the highest version.
+
+If `R + W > N`, any set of nodes you read from overlaps with any set that took the write, so a read always sees the latest acknowledged write. I tested this by giving a child an old value on purpose: reading from it with `r=1` returned the old value, and `r=2` returned the newest one. The default is `w=1` and `r=1`, which is the original fast behavior.
+
+### Fixing replica divergence with versions
+
+Each replicated write is sent by its own goroutine, so two writes to the same key can reach a child in the wrong order. After 200 concurrent writes, the parent had `k0=200`, but the children were stuck at `160`, `155`, and `170` **permanently**. That isn't lag, it's divergence.
+
+The fix uses the version numbers. Each child remembers the version of every key and ignores any update that isn't newer. Deletes are versioned too: instead of forgetting the key, a child records "deleted at version N" (a **tombstone**), so an old write that shows up late can't bring a deleted key back. New children also sync with versions now (`GET /snapshot`) and merge key by key, keeping whichever version is newer. After the fix, the same 200-write test ends with every node identical, including two children that joined in the middle of it.
+
+### Bugs I found with the race detector
+
+Running the cluster with `go build -race` turned up real bugs that I then fixed:
+
+- **Data races:** replication looped over the child list while new children were being added, and handlers read the parent's address while it was being changed. Now those values are read under the lock, and the loops work on a copy of the list.
+- **Join gap:** a new child registered before its HTTP server was listening, so a write sent in that window was lost. Now it opens its port first, then registers and syncs.
+- **No timeouts:** a hung node made the parent wait forever. Every node-to-node call now uses one shared client with a 1-second timeout.
+- **Small ones:** keys with spaces or `&` broke delete URLs (now escaped), and a restarted child was added to the list twice (now deduped).
+
 ## Measuring it
 
 To check that adding nodes really adds read capacity, I wrote a load tester in Go (`tests/stresstest.go`). It sends 10,000 `GET` requests, spreads them round-robin across the nodes, and times the whole run. Building it taught me several core Go concurrency tools:
@@ -94,6 +146,25 @@ docker run -d --name child2 --network distnet -p 8082:8080 \
   -e PARENT_NODE=parent:8080 -e SELF_ADDRESS=child2:8080 distdb -port 8080
 ```
 
+Persistence and quorums:
+
+```bash
+go run . -parent -port 8080 -wal data.wal                                   # parent that survives restarts
+curl -X POST "localhost:8081/put?w=3" -d '{"key":"name","value":"ben"}'     # wait until 3 nodes have it
+curl "localhost:8082/get?key=name&r=2"                                      # ask 2 replicas, newest wins
+curl localhost:8080/children                                                # current replica set
+```
+
+Two shards (every node gets the same `-shards` list, and each parent's `SELF_ADDRESS` must match it):
+
+```bash
+SELF_ADDRESS=localhost:8080 go run . -parent -port 8080 -shards localhost:8080,localhost:9090
+SELF_ADDRESS=localhost:9090 go run . -parent -port 9090 -shards localhost:8080,localhost:9090
+
+curl -L -X POST localhost:8080/put -d '{"key":"name","value":"ben"}'   # -L follows the redirect to the owning shard
+curl -L "localhost:9090/get?key=name"
+```
+
 ## What I learned
 
 **Go**
@@ -114,17 +185,37 @@ docker run -d --name child2 --network distnet -p 8082:8080 \
 - Idempotency, and using a marker header to prevent replication loops
 - Cluster membership, bootstrapping a new replica, and state transfer
 - The limits of this design: the parent is a write bottleneck and a single point of failure
+- Durability: write-ahead logs, `fsync`, crash recovery by replay, and torn writes
+- Failure detection: timeouts, miss thresholds, and why "dead" and "slow" look the same
+- Leader election, and why doing it without consensus can end with two leaders
+- Partitioning with consistent hashing and virtual nodes
+- Quorums (`R + W > N`), last-writer-wins with version numbers, and tombstones
+
+## Known limitations
+
+These are the problems I know about and haven't solved yet:
+
+- **Two parents at once (split brain):** if the old parent comes back after a failover, or the network splits the cluster in two, both sides can act as parent. Fixing this properly needs consensus (Raft), with terms and majority votes.
+- **Lost writes on failover:** replication is asynchronous by default, so writes the old parent hadn't replicated yet are gone. The promoted child also has no write-ahead log.
+- **A failed quorum write isn't rolled back:** a 503 from `?w=` means "not confirmed on enough nodes", but the parent and some children may still keep the write.
+- **Shards don't move data:** adding a shard changes who owns some keys, but those keys aren't copied over to it. Failover inside a sharded cluster also isn't wired into the ring yet.
+- **Tombstones are never cleaned up**, so deleted keys still take up a little memory.
+- **No authentication between nodes:** anyone who can reach a child can send it a request marked `X-Replication: true`.
 
 ## Next steps
 
 - [ ] **Persistence:** append-only log and snapshots, so a node survives a restart
-- [ ] **Health checks:** heartbeat children and drop dead ones from the replica set
+- [x] **Health checks:** heartbeat children and drop dead ones from the replica set
 - [ ] **Parent failover:** remove the single point of failure with leader election (**Raft**)
-- [ ] **Sharding:** consistent hashing to scale _writes_, not just reads
-- [ ] **Tunable consistency:** quorum reads/writes (`R + W > N`)
+- [x] **Sharding:** consistent hashing to scale _writes_, not just reads
+- [x] **Tunable consistency:** quorum reads/writes (`R + W > N`)
 - [ ] **Multi-machine deploy:** one node per EC2 instance (or ECS), with EC2 load-test numbers
 - [ ] **Real tests:** table-driven `httptest` unit tests under `go test -race`, plus fixes
       for the two bugs above (per-key sequence numbers; listen before registering)
+
+## Credits
+
+This project started as a rebuild of Mihir Sharma's GoMiniDistro, described in [Building a Distributed Database in Go: The Parent-Child Approach](https://medium.com/@mailid4manu/building-a-distributed-database-in-go-the-parent-child-approach-ff51ff859d8a). I rebuilt the original parent-child design step by step to learn Go and distributed systems, then extended it with everything under [Going further](#going-further).
 
 ## License
 
